@@ -1,4 +1,11 @@
 from datetime import datetime, timezone
+import math
+import json
+import os
+import sys
+import pytest
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from main import (
     next_or_none,
@@ -9,6 +16,10 @@ from main import (
     align_next_display_ts,
     is_display_time,
     select_underlying_for_option,
+    parse_option_inst_id,
+    parse_future_inst_id,
+    black76_price,
+    implied_vol_black,
 )
 
 def test_next_or_none():
@@ -85,6 +96,22 @@ def test_time_helpers():
     assert is_display_time(ts_0919, ts_0900, "09:00", "09:20", 5) is True
     assert is_display_time(ts_0920, ts_0900, "09:00", "09:20", 5) is False
 
+
+def test_align_next_display_ts_before_window_starts():
+    dt_in = datetime(2025, 8, 12, 8, 58, 0, tzinfo=timezone.utc)
+    aligned_ms = align_next_display_ts(int(dt_in.timestamp() * 1000), 5, "09:00")
+    dt_out = datetime.fromtimestamp(aligned_ms / 1000, tz=timezone.utc)
+    assert dt_out == datetime(2025, 8, 12, 9, 0, 0, tzinfo=timezone.utc)
+
+
+def test_is_display_time_without_next_display_uses_interval_logic():
+    ts_0900 = int(datetime(2025, 8, 12, 9, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    ts_0902 = int(datetime(2025, 8, 12, 9, 2, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    ts_0905 = int(datetime(2025, 8, 12, 9, 5, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    assert is_display_time(ts_0900, None, "09:00", "09:20", 5) is True
+    assert is_display_time(ts_0902, None, "09:00", "09:20", 5) is False
+    assert is_display_time(ts_0905, None, "09:00", "09:20", 5) is True
+
 def test_select_underlying_for_option():
     futures_state = {
         "BTC-USD-250926": (111, 12345.6),
@@ -93,11 +120,80 @@ def test_select_underlying_for_option():
     selected = select_underlying_for_option("BTC-USD-250926-120000-C", futures_state)
     assert selected == ("BTC-USD-250926", 111, 12345.6)
 
-def test_run_chronological_merge_smoke():
-    f_state, o_state, prev_ts = run_chronological_merge(
-        "data/okex_futures_20250813",
-        "data/okex_options_20250813",
-    )
+
+def test_select_underlying_for_option_returns_none_when_no_matching_expiry():
+    futures_state = {"BTC-USD-250815": (110, 12000.0)}
+    selected = select_underlying_for_option("BTC-USD-250926-120000-C", futures_state)
+    assert selected is None
+
+
+def test_parse_option_and_future_inst_id_valid():
+    opt = parse_option_inst_id("BTC-USD-250926-120000-C")
+    fut = parse_future_inst_id("BTC-USD-250926")
+    assert opt["base"] == "BTC"
+    assert opt["quote"] == "USD"
+    assert opt["strike"] == 120000.0
+    assert opt["option"] == "C"
+    assert fut["base"] == "BTC"
+    assert fut["quote"] == "USD"
+    assert fut["expiry"] == opt["expiry"]
+
+
+def test_parse_option_inst_id_invalid_raises():
+    with pytest.raises(ValueError):
+        parse_option_inst_id("BTC-USD-250926-120000")
+
+
+def test_black76_price_and_implied_vol_round_trip_call():
+    F = 120000.0
+    K = 120000.0
+    T = 30 / 365.25
+    sigma_true = 0.55
+    price = black76_price(F, K, T, sigma_true, "C", r=0.0)
+    sigma_est = implied_vol_black(price, F, K, T, "C", r=0.0)
+    assert sigma_est is not None
+    assert math.isclose(sigma_est, sigma_true, rel_tol=0, abs_tol=1e-4)
+
+
+def test_implied_vol_returns_none_for_price_below_intrinsic():
+    F = 120000.0
+    K = 100000.0
+    T = 20 / 365.25
+    bad_price = 1.0  # far below discounted intrinsic for an ITM call
+    sigma = implied_vol_black(bad_price, F, K, T, "C", r=0.0)
+    assert sigma is None
+
+
+def test_black76_price_rejects_invalid_option_type():
+    with pytest.raises(ValueError):
+        black76_price(120000.0, 120000.0, 0.1, 0.5, "X", r=0.0)
+
+def test_run_chronological_merge_smoke(tmp_path):
+    futures_file = tmp_path / "futures.jsonl"
+    options_file = tmp_path / "options.jsonl"
+
+    futures_msg = {
+        "arg": {"channel": "tickers"},
+        "data": [
+            {"instId": "BTC-USD-250926", "ts": "1000", "last": "120000"},
+        ],
+    }
+    options_msg = {
+        "arg": {"channel": "books5"},
+        "data": [
+            {
+                "instId": "BTC-USD-250926-120000-C",
+                "ts": "1001",
+                "bids": [["0.01", "10"], ["0.009", "20"], ["0.008", "30"]],
+                "asks": [["0.011", "11"], ["0.012", "21"], ["0.013", "31"]],
+            }
+        ],
+    }
+
+    futures_file.write_text(json.dumps(futures_msg) + "\n", encoding="utf-8")
+    options_file.write_text(json.dumps(options_msg) + "\n", encoding="utf-8")
+
+    f_state, o_state, prev_ts = run_chronological_merge(str(futures_file), str(options_file))
     assert isinstance(f_state, dict) and len(f_state) > 0
     assert isinstance(o_state, dict) and len(o_state) > 0
-    assert prev_ts is not None
+    assert prev_ts == 1001

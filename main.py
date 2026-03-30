@@ -1,6 +1,8 @@
 import json
 from datetime import datetime, timezone, timedelta
 from itertools import islice
+import math
+from scipy.stats import norm
 
 
 def _to_float(value):
@@ -306,6 +308,93 @@ def select_underlying_for_option(option_inst_id, futures_state):
 
     return (best_inst_id, best_ts_ms, best_F)
         
+
+def black76_price(F, K, T, sigma, option_type, r=0):
+    if F <= 0 or F is None:
+        raise ValueError(f'Invalid F: {F}') 
+    
+    if K <= 0 or K is None:
+        raise ValueError(f'Invalid K: {K}')
+    
+    if T < 0 or T is None:
+        raise ValueError(f'Invalid T: {T}')
+    
+    if sigma < 0 or sigma is None: 
+        raise ValueError(f'Invalid sigma: {sigma}')
+    
+    if option_type not in 'CP':
+        raise ValueError(f'Invalid option type: {option_type}')
+
+    if T == 0 or sigma == 0:
+       if option_type == 'C':
+           return math.exp(-r*T) * max(F - K, 0)
+       else:
+           return math.exp(-r*T) * max(K - F, 0)
+       
+
+    d1 = (math.log(F / K) + 0.5*(sigma**2)*T) / (sigma * math.sqrt(T))
+    d2 = d1 - (sigma * math.sqrt(T))
+
+    if option_type == 'C':
+        price = math.exp(-r * T) * (F * norm.cdf(d1) - K * norm.cdf(d2))
+    else:
+        price = math.exp(-r * T) * (K * norm.cdf(-d2) - F * norm.cdf(-d1))
+
+    return price
+
+
+def implied_vol_black(market_price, F, K, T, option_type, r=0, tol=1e-6, max_iter=100):
+    if market_price < 0 or not market_price:
+        raise ValueError(f'Invalid market price: {market_price}')
+    
+    if F < 0 or not F:
+        raise ValueError(f'Invalid F: {F}')
+    
+    if K < 0 or not K:
+        raise ValueError(f'Invalid K: {K}')
+    
+    if T < 0 or not T:
+        raise ValueError(f'Invalid T: {T}')
+    
+    if option_type not in 'CP':
+        raise ValueError(f'Invalid option type: {option_type}')
+    
+    if option_type == 'C':
+        discounted_intrinsic = math.exp(-r * T) * max(F - K, 0)
+    else:
+        discounted_intrinsic = math.exp(-r * T) * max(K - F, 0)
+    
+    if market_price < discounted_intrinsic - tol:
+        return None
+    
+    if T == 0:
+        if abs(market_price - discounted_intrinsic) <= tol:
+            return 0.0
+        
+        return None
+    
+    vol_low = 1e-6
+    vol_high = 5
+
+    price_low = black76_price(F, K, T, vol_low, option_type, r)
+    price_high = black76_price(F, K, T, vol_high, option_type, r)
+
+    if market_price < price_low - tol or market_price > price_high + tol:
+        return None
+    
+    for _ in range(max_iter):
+        vol_mid = 0.5 * (vol_high + vol_low)
+        price_mid = black76_price(F, K, T, vol_mid, option_type, r)
+
+        if abs(price_mid - market_price) <= tol:
+            return vol_mid
+        
+        if price_mid < market_price:
+            vol_low = vol_mid
+        else:
+            vol_high = vol_mid
+
+    return 0.5 * (vol_low + vol_high)
 
 if __name__ == "__main__":
     futures_file = "data/okex_futures_20250813"
