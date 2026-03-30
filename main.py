@@ -74,6 +74,9 @@ def load_options(filepath):
             inst_id = msg.get('arg', {}).get('instId')
 
             for item in msg.get('data', []):
+                instId = item.get('instId')
+                if instId is None or not instId.startswith('BTC-USD'): continue
+
                 asks = item.get('asks', [])
                 bids = item.get('bids', [])
 
@@ -85,7 +88,7 @@ def load_options(filepath):
                 rows.append({
                     'channel': channel,
                     'arg_instId': inst_id,
-                    'instId': item.get('instId'),
+                    'instId': instId,
                     'bestAskPx': best_ask_px,
                     'bestAskSz': best_ask_sz,
                     'bestBidPx': best_bid_px,
@@ -128,3 +131,17 @@ print(futures_df.columns.tolist())
 options_df = load_options('data/okex_options_20250813')
 print(options_df.head())
 print(options_df.columns.tolist())
+
+btc_futures = futures_df[futures_df["instId"].str.startswith("BTC-USD-")].copy()
+btc_options = options_df[options_df["baseCcy"] == "BTC"].copy()
+
+futures_for_merge = btc_futures[["expiry", "instId", "mid", "ts"]].copy()
+futures_for_merge = futures_for_merge.rename(columns={
+    "instId": "futureInstId",
+    "mid": "futureMid",
+    "ts": "futureTs"
+})
+
+options_merged = btc_options.merge(futures_for_merge, on="expiry", how="left")
+
+print(options_merged[["instId", "strike", "optionType", "mid", "expiry", "futureInstId", "futureMid"]].head())
