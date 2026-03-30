@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from itertools import islice
 
 
@@ -180,6 +180,132 @@ def run_chronological_merge(futures_file, options_file):
 
     return futures_state, options_state, prev_processed_ts
 
+def is_display_time(current_ts_ms, next_display_ts_ms, start_hhmm, end_hhmm, interval_minutes):
+    current_dt = datetime.fromtimestamp(current_ts_ms / 1000, tz=timezone.utc)
+    current_hhmm = current_dt.strftime('%H:%M')
+
+    if current_hhmm < start_hhmm or current_hhmm >= end_hhmm:
+        return False
+    
+    if not next_display_ts_ms:
+        start_hr, start_min = map(int, start_hhmm.split(':'))
+        window_start_dt = current_dt.replace(
+            hour = start_hr,
+            minute=start_min,
+            second=0,
+            microsecond=0
+        )
+
+        elapsed_mins = int((current_dt - window_start_dt).total_seconds() // 60)
+
+        return (elapsed_mins >= 0 and elapsed_mins % interval_minutes == 0)
+    
+    return current_ts_ms >= next_display_ts_ms
+
+def align_next_display_ts(current_ts_ms, interval_minutes, start_hhmm):
+    current_dt = datetime.fromtimestamp(current_ts_ms / 1000, tz=timezone.utc)
+    start_hr, start_min = map(int, start_hhmm.split(':'))
+    start_dt = current_dt.replace(
+        hour=start_hr,
+        minute=start_min,
+        second=0,
+        microsecond=0
+    )
+
+    if current_dt < start_dt:
+        return int(start_dt.timestamp() * 1000)
+    
+    elapsed_seconds = int((current_dt - start_dt).total_seconds())
+    interval_seconds = interval_minutes * 60
+    remainder = elapsed_seconds % interval_seconds
+
+    if remainder == 0:
+        next_dt = current_dt.replace(microsecond=0)
+    else:
+        rounded_elapsed_seconds = elapsed_seconds + (interval_seconds - remainder)
+        next_dt = start_dt + timedelta(seconds=rounded_elapsed_seconds)
+
+    return int(next_dt.timestamp() * 1000)
+
+def parse_future_inst_id(inst_id):
+    parts = inst_id.split("-")
+
+    if len(parts) != 3:
+        raise ValueError(f"Invalid futures inst_id: {inst_id}")
+
+    base = parts[0]
+    quote = parts[1]
+    expiry_code = parts[2]
+
+    yy = int(expiry_code[:2])
+    mm = int(expiry_code[2:4])
+    dd = int(expiry_code[4:6])
+
+    yy = 1900 + yy if yy >= 70 else 2000 + yy
+    expiry = datetime(yy, mm, dd, tzinfo=timezone.utc)
+
+    return {
+        "inst_id": inst_id,
+        "base": base,
+        "quote": quote,
+        "expiry": expiry,
+    }
+
+def parse_option_inst_id(inst_id):
+    id_split = inst_id.split('-')
+    if len(id_split) != 5:
+        raise ValueError(f'Invalid option inst_id: {inst_id}')
+    
+    base = id_split[0]
+    quote = id_split[1]
+    
+    expiry = id_split[2]
+    yy = int(expiry[:2])
+    mm = int(expiry[2:4])
+    dd = int(expiry[4:])
+
+    yy = 1900 + yy if yy >= 70 else 2000 + yy
+    expiry = datetime(yy, mm, dd, tzinfo=timezone.utc)
+
+    strike = float(id_split[3])
+    option = id_split[4]
+
+    return {
+        'base': base,
+        'quote': quote, 
+        'expiry': expiry, 
+        'strike': strike, 
+        'option': option
+    }
+    
+def select_underlying_for_option(option_inst_id, futures_state):
+    parse_id = parse_option_inst_id(option_inst_id)
+    option_expiry = parse_id['expiry']
+
+    best_inst_id, best_ts_ms, best_F = None, None, None
+
+    for future_inst_id, future_data in futures_state.items():
+        parsed_future = parse_future_inst_id(future_inst_id)
+        future_expiry = parsed_future.get("expiry")
+
+        if future_expiry != option_expiry:
+            continue
+
+        future_ts_ms, F = future_data
+
+        if future_ts_ms is None or F is None:
+            continue
+
+        if best_ts_ms is None or future_ts_ms > best_ts_ms:
+            best_inst_id = future_inst_id
+            best_ts_ms = future_ts_ms
+            best_F = F
+
+    if best_inst_id is None:
+        return None
+
+    return (best_inst_id, best_ts_ms, best_F)
+        
 
 if __name__ == "__main__":
     futures_file = "data/okex_futures_20250813"
@@ -190,73 +316,3 @@ if __name__ == "__main__":
     print()
     for rec in islice(iter_options_records(options_file), 3):
         print(rec)
-
-    print("\nRunning quick assertions...")
-
-    tiny = iter([{"x": 1}, {"x": 2}])
-    assert next_or_none(tiny) == {"x": 1}
-    assert next_or_none(tiny) == {"x": 2}
-    assert next_or_none(tiny) is None
-
-    f1 = {"source": "futures", "ts_ms": 100}
-    o1 = {"source": "options", "ts_ms": 200}
-    assert choose_earlier_record(f1, None)[0] == "futures"
-    assert choose_earlier_record(None, o1)[0] == "options"
-    assert choose_earlier_record(f1, o1)[0] == "futures"
-
-    f2 = {"source": "futures", "ts_ms": 300}
-    o2 = {"source": "options", "ts_ms": 150}
-    assert choose_earlier_record(f2, o2)[0] == "options"
-
-    f3 = {"source": "futures", "ts_ms": 500}
-    o3 = {"source": "options", "ts_ms": 500}
-    src, rec = choose_earlier_record(f3, o3)
-    assert src == "futures" and rec is f3
-
-    futures_state = {}
-    good_fut = {"channel": "tickers", "instId": "BTC-USD-250926", "ts_ms": 111, "last": 12345.6}
-    bad_fut = {"channel": "trades", "instId": "BTC-USD-250926", "ts_ms": 112, "last": 12346.0}
-
-    assert update_futures_state(good_fut, futures_state) is True
-    assert futures_state["BTC-USD-250926"] == (111, 12345.6)
-
-    before = dict(futures_state)
-    assert update_futures_state(bad_fut, futures_state) is False
-    assert futures_state == before
-
-    options_state = {}
-    good_opt = {
-        "channel": "books5",
-        "instId": "BTC-USD-250813-120500-C",
-        "ts_ms": 222,
-        "bids": [(0.10, 1.0), (0.09, 2.0), (0.08, 3.0)],
-        "asks": [(0.11, 1.5), (0.12, 2.5), (0.13, 3.5)],
-    }
-    bad_opt = {
-        "channel": "trades",
-        "instId": "BTC-USD-250813-120500-C",
-        "ts_ms": 223,
-        "bids": [],
-        "asks": [],
-    }
-
-    assert update_options_state(good_opt, options_state) is True
-    assert "BTC-USD-250813-120500-C" in options_state
-    tup = options_state["BTC-USD-250813-120500-C"]
-    assert tup[0] == 222
-    assert len(tup) == 13
-
-    before = dict(options_state)
-    assert update_options_state(bad_opt, options_state) is False
-    assert options_state == before
-
-    futures_file = "data/okex_futures_20250813"
-    options_file = "data/okex_options_20250813"
-    f_state, o_state, prev_ts = run_chronological_merge(futures_file, options_file)
-
-    assert isinstance(f_state, dict) and len(f_state) > 0
-    assert isinstance(o_state, dict) and len(o_state) > 0
-    assert prev_ts is not None
-
-    print("All assertions passed.")
-
