@@ -20,6 +20,8 @@ from main import (
     parse_future_inst_id,
     black76_price,
     implied_vol_black,
+    run_iv_engine,
+    compute_iv_snapshot,
 )
 
 def test_next_or_none():
@@ -121,6 +123,15 @@ def test_select_underlying_for_option():
     assert selected == ("BTC-USD-250926", 111, 12345.6)
 
 
+def test_select_underlying_for_option_ignores_wrong_base_asset():
+    futures_state = {
+        "ETH-USDT-250926": (200, 4500.0),
+        "BTC-USD-250926": (100, 120000.0),
+    }
+    selected = select_underlying_for_option("BTC-USD-250926-120000-C", futures_state)
+    assert selected == ("BTC-USD-250926", 100, 120000.0)
+
+
 def test_select_underlying_for_option_returns_none_when_no_matching_expiry():
     futures_state = {"BTC-USD-250815": (110, 12000.0)}
     selected = select_underlying_for_option("BTC-USD-250926-120000-C", futures_state)
@@ -197,3 +208,83 @@ def test_run_chronological_merge_smoke(tmp_path):
     assert isinstance(f_state, dict) and len(f_state) > 0
     assert isinstance(o_state, dict) and len(o_state) > 0
     assert prev_ts == 1001
+
+
+def test_run_iv_engine_smoke(tmp_path):
+    futures_file = tmp_path / "futures_iv.jsonl"
+    options_file = tmp_path / "options_iv.jsonl"
+
+    t0 = int(datetime(2025, 8, 12, 9, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    t1 = int(datetime(2025, 8, 12, 9, 5, 0, tzinfo=timezone.utc).timestamp() * 1000)
+
+    futures_msgs = [
+        {
+            "arg": {"channel": "tickers"},
+            "data": [{"instId": "BTC-USD-250926", "ts": str(t0), "last": "120000"}],
+        },
+        {
+            "arg": {"channel": "tickers"},
+            "data": [{"instId": "BTC-USD-250926", "ts": str(t1), "last": "120500"}],
+        },
+    ]
+    options_msgs = [
+        {
+            "arg": {"channel": "books5"},
+            "data": [
+                {
+                    "instId": "BTC-USD-250926-120000-C",
+                    "ts": str(t0),
+                    "bids": [["0.01", "10"], ["0.009", "20"], ["0.008", "30"]],
+                    "asks": [["0.011", "11"], ["0.012", "21"], ["0.013", "31"]],
+                }
+            ],
+        },
+        {
+            "arg": {"channel": "books5"},
+            "data": [
+                {
+                    "instId": "BTC-USD-250926-120000-C",
+                    "ts": str(t1),
+                    "bids": [["0.012", "10"], ["0.011", "20"], ["0.010", "30"]],
+                    "asks": [["0.013", "11"], ["0.014", "21"], ["0.015", "31"]],
+                }
+            ],
+        },
+    ]
+
+    futures_file.write_text("".join(json.dumps(m) + "\n" for m in futures_msgs), encoding="utf-8")
+    options_file.write_text("".join(json.dumps(m) + "\n" for m in options_msgs), encoding="utf-8")
+
+    f_state, o_state, prev_ts, stats = run_iv_engine(
+        str(futures_file),
+        str(options_file),
+        start_hhmm="09:00",
+        end_hhmm="09:20",
+        interval_minutes=5,
+        r=0.0,
+    )
+
+    assert isinstance(f_state, dict) and len(f_state) > 0
+    assert isinstance(o_state, dict) and len(o_state) > 0
+    assert prev_ts == t1
+    assert stats["processed_records"] == 4
+    assert stats["display_count"] >= 1
+
+
+def test_compute_iv_snapshot_converts_btc_option_price_units():
+    # option mid raw=0.011 BTC -> model price ~= 1320 USD when F=120000
+    options_state = {
+        "BTC-USD-250926-120000-C": (
+            1000,  # ts_ms
+            0.010, 10.0, 0.009, 5.0, 0.008, 3.0,  # bids
+            0.012, 11.0, 0.013, 6.0, 0.014, 4.0,  # asks
+        )
+    }
+    futures_state = {"BTC-USD-250926": (1000, 120000.0)}
+    now_ts_ms = int(datetime(2025, 8, 12, 16, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+
+    rows = compute_iv_snapshot(options_state, futures_state, now_ts_ms, r=0.0)
+    assert len(rows) == 1
+    row = rows[0]
+    assert math.isclose(row["market_price_raw"], 0.011, rel_tol=0, abs_tol=1e-12)
+    assert math.isclose(row["market_price"], 1320.0, rel_tol=0, abs_tol=1e-9)

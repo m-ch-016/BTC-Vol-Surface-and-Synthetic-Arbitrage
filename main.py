@@ -1,6 +1,5 @@
 import json
 from datetime import datetime, timezone, timedelta
-from itertools import islice
 import math
 from scipy.stats import norm
 
@@ -283,14 +282,16 @@ def parse_option_inst_id(inst_id):
 def select_underlying_for_option(option_inst_id, futures_state):
     parse_id = parse_option_inst_id(option_inst_id)
     option_expiry = parse_id['expiry']
+    option_base = parse_id['base']
 
     best_inst_id, best_ts_ms, best_F = None, None, None
 
     for future_inst_id, future_data in futures_state.items():
         parsed_future = parse_future_inst_id(future_inst_id)
         future_expiry = parsed_future.get("expiry")
+        future_base = parsed_future.get("base")
 
-        if future_expiry != option_expiry:
+        if future_base != option_base or future_expiry != option_expiry:
             continue
 
         future_ts_ms, F = future_data
@@ -310,16 +311,16 @@ def select_underlying_for_option(option_inst_id, futures_state):
         
 
 def black76_price(F, K, T, sigma, option_type, r=0):
-    if F <= 0 or F is None:
+    if F is None or F <= 0:
         raise ValueError(f'Invalid F: {F}') 
     
-    if K <= 0 or K is None:
+    if K is None or K <= 0:
         raise ValueError(f'Invalid K: {K}')
     
-    if T < 0 or T is None:
+    if T is None or T < 0:
         raise ValueError(f'Invalid T: {T}')
     
-    if sigma < 0 or sigma is None: 
+    if sigma is None or sigma < 0: 
         raise ValueError(f'Invalid sigma: {sigma}')
     
     if option_type not in 'CP':
@@ -344,16 +345,16 @@ def black76_price(F, K, T, sigma, option_type, r=0):
 
 
 def implied_vol_black(market_price, F, K, T, option_type, r=0, tol=1e-6, max_iter=100):
-    if market_price < 0 or not market_price:
+    if market_price < 0 or market_price is None:
         raise ValueError(f'Invalid market price: {market_price}')
     
-    if F < 0 or not F:
+    if F < 0 or F is None:
         raise ValueError(f'Invalid F: {F}')
     
-    if K < 0 or not K:
+    if K < 0 or K is None:
         raise ValueError(f'Invalid K: {K}')
     
-    if T < 0 or not T:
+    if T < 0 or T is None:
         raise ValueError(f'Invalid T: {T}')
     
     if option_type not in 'CP':
@@ -396,12 +397,217 @@ def implied_vol_black(market_price, F, K, T, option_type, r=0, tol=1e-6, max_ite
 
     return 0.5 * (vol_low + vol_high)
 
+
+def compute_option_market_price(option_state_tuple):
+    # tuple layout:
+    # (ts_ms, bid1px, bid1sz, bid2px, bid2sz, bid3px, bid3sz,
+    #  ask1px, ask1sz, ask2px, ask2sz, ask3px, ask3sz)
+    bid1px = option_state_tuple[1]
+    ask1px = option_state_tuple[7]
+
+    if bid1px is None or bid1px <= 0:
+        return None
+    
+    if ask1px is None or ask1px <= 0:
+        return None
+    
+    mid = (bid1px + ask1px) / 2
+
+    return mid
+
+def compute_time_to_expiry_years(expiry_dt, now_ts_ms, day_count = 365.25):
+    now_dt = datetime.fromtimestamp(now_ts_ms / 1000, tz=timezone.utc)
+    difference_seconds = max((expiry_dt - now_dt).total_seconds(), 0.0)
+    difference = difference_seconds / (day_count * 24 * 3600)
+
+    return difference
+
+def compute_iv_snapshot(options_state, futures_state, now_ts_ms, r=0):
+    snapshot_rows = []
+
+    for option_inst_id, option_data in options_state.items():
+        try:
+            parsed_option = parse_option_inst_id(option_inst_id)
+        except Exception:
+            continue
+
+        option_base = parsed_option.get("base")
+        option_quote = parsed_option.get("quote")
+        expiry = parsed_option.get("expiry")
+        K = parsed_option.get("strike")
+        option_type = parsed_option.get("option")
+
+        if K is None or option_type is None or expiry is None:
+            continue
+
+        underlying = select_underlying_for_option(option_inst_id, futures_state)
+        if underlying is None:
+            continue
+
+        future_inst_id, future_ts_ms, F = underlying
+
+        if F is None:
+            continue
+
+        try:
+            market_price_raw = compute_option_market_price(option_data)
+        except Exception:
+            continue
+
+        if market_price_raw is None:
+            continue
+
+        # OKX BTC options premiums are quoted in underlying coin units.
+        # Convert to USD-like model units so (price, F, K) are consistent.
+        if option_base == "BTC" and option_quote == "USD":
+            market_price = market_price_raw * F
+        else:
+            market_price = market_price_raw
+
+        try:
+            T = compute_time_to_expiry_years(expiry, now_ts_ms)
+        except Exception:
+            continue
+
+        if T is None or T <= 0:
+            continue
+
+        try:
+            iv = implied_vol_black(market_price, F, K, T, option_type, r=r)
+        except Exception:
+            iv = None
+
+        row = {
+            "ts_ms": now_ts_ms,
+            "option_inst_id": option_inst_id,
+            "future_inst_id": future_inst_id,
+            "option_ts_ms": option_data[0],
+            "future_ts_ms": future_ts_ms,
+            "expiry": expiry,
+            "K": K,
+            "option_type": option_type,
+            "F": F,
+            "T": T,
+            "market_price_raw": market_price_raw,
+            "market_price": market_price,
+            "iv": iv,
+        }
+
+        snapshot_rows.append(row)
+
+    return snapshot_rows
+
+def format_iv_output(snapshot_rows, now_ts_ms, limit=20):
+    if len(snapshot_rows) == 0:
+        print('No valid IVs')
+        return
+    
+    snapshot_rows = sorted(snapshot_rows, key = lambda row: (row['expiry'], row['K'], row['option_type']))
+    display_rows = snapshot_rows[:limit]
+
+    now_dt = datetime.fromtimestamp(now_ts_ms / 1000, tz=timezone.utc)
+    print(f"IV snapshot at {now_dt.isoformat()} UTC")
+    print(
+        f"{'option_inst_id':<25} {'future_inst_id':<18} {'type':<4} "
+        f"{'K':>10} {'F':>10} {'T':>10} {'price':>10} {'iv':>10}"
+    )
+    print("-" * 105)
+
+    for row in display_rows:
+        option_inst_id = row.get("option_inst_id", "")
+        future_inst_id = row.get("future_inst_id", "")
+        option_type = row.get("option_type", "")
+        K = row.get("K")
+        F = row.get("F")
+        T = row.get("T")
+        market_price = row.get("market_price")
+        iv = row.get("iv")
+
+        K_str = f"{K:.2f}" if K is not None else ""
+        F_str = f"{F:.2f}" if F is not None else ""
+        T_str = f"{T:.6f}" if T is not None else ""
+        price_str = f"{market_price:.4f}" if market_price is not None else ""
+        iv_str = f"{iv:.4f}" if iv is not None else "None"
+
+        print(
+            f"{option_inst_id:<25} {future_inst_id:<18} {option_type:<4} "
+            f"{K_str:>10} {F_str:>10} {T_str:>10} {price_str:>10} {iv_str:>10}"
+        )
+
+    print()
+    print(f'Showing {len(display_rows)} of {len(snapshot_rows)}')
+
+
+def run_iv_engine(futures_file, options_file, start_hhmm='09:00', end_hhmm='09:20', interval_minutes=5, r=0.0):
+    futures_stream = iter_futures_records(futures_file)
+    options_stream = iter_options_records(options_file)
+
+    futures_state = {}
+    options_state = {}
+    prev_processed_ts = None
+    processed_records = 0
+    display_count = 0
+    next_display_ts_ms = None
+
+    next_future = next_or_none(futures_stream)
+    next_option = next_or_none(options_stream)
+
+    while next_future or next_option:
+        chosen = choose_earlier_record(next_future, next_option)
+        if chosen is None:
+            break
+
+        stream_name, record = chosen
+        current_ts_ms = record["ts_ms"]
+
+        if stream_name == "futures":
+            update_futures_state(record, futures_state)
+            next_future = next_or_none(futures_stream)
+        else:
+            update_options_state(record, options_state)
+            next_option = next_or_none(options_stream)
+
+        prev_processed_ts = current_ts_ms
+        processed_records += 1
+
+        if next_display_ts_ms is None:
+            next_display_ts_ms = align_next_display_ts(current_ts_ms, interval_minutes, start_hhmm)
+
+        if is_display_time(current_ts_ms, next_display_ts_ms, start_hhmm, end_hhmm, interval_minutes):
+            snapshot_rows = compute_iv_snapshot(options_state, futures_state, current_ts_ms, r=r)
+            valid_rows = [row for row in snapshot_rows if row.get("iv") is not None]
+            
+            if valid_rows:
+                format_iv_output(valid_rows, current_ts_ms)
+                display_count += 1
+
+            next_display_ts_ms += interval_minutes * 60 * 1000
+
+        current_hhmm = datetime.fromtimestamp(current_ts_ms / 1000, tz=timezone.utc).strftime("%H:%M")
+        if current_hhmm >= end_hhmm:
+            break
+
+    return futures_state, options_state, prev_processed_ts, {
+        "processed_records": processed_records,
+        "display_count": display_count,
+    }
+
 if __name__ == "__main__":
     futures_file = "data/okex_futures_20250813"
     options_file = "data/okex_options_20250813"
 
-    for rec in islice(iter_futures_records(futures_file), 3):
-        print(rec)
-    print()
-    for rec in islice(iter_options_records(options_file), 3):
-        print(rec)
+    _, _, prev_ts, stats = run_iv_engine(
+        futures_file,
+        options_file,
+        start_hhmm="16:00",
+        end_hhmm="16:20",
+        interval_minutes=5,
+        r=0.0,
+    )
+
+    print("\nRun summary")
+    print(f"processed_records={stats['processed_records']}")
+    print(f"display_count={stats['display_count']}")
+    if prev_ts is not None:
+        prev_dt = datetime.fromtimestamp(prev_ts / 1000, tz=timezone.utc)
+        print(f"last_processed_ts={prev_ts} ({prev_dt.isoformat()})")
